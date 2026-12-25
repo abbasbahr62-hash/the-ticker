@@ -65,4 +65,50 @@ async function pool(items, size, fn) {
   const out = new Array(items.length);
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(size, items.length) }, async () => {
-    while (i
+    while (i < items.length) { const k = i++; try { out[k] = await fn(items[k]); } catch (e) { out[k] = { s: items[k], err: String(e.message || e) }; } }
+  }));
+  return out;
+}
+
+async function news(q) {
+  const j = await yget(`/v1/finance/search?q=${encodeURIComponent(q)}&quotesCount=0&newsCount=40&enableFuzzyQuery=false`);
+  return (j.news || []).map(n => ({ title: n.title, src: n.publisher, link: n.link, t: n.providerPublishTime }));
+}
+
+function json(body, status = 200, ttl = 0) {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': ttl ? `public, max-age=${Math.min(ttl, 30)}, s-maxage=${ttl}` : 'no-store',
+    },
+  });
+}
+
+export default async (req) => {
+  const u = new URL(req.url), p = u.searchParams, type = p.get('type');
+  try {
+    if (type === 'chart') {
+      const s = p.get('symbol') || '', iv = p.get('interval') || '1d', rg = p.get('range') || '1y';
+      if (!SYM.test(s) || !INTERVALS.has(iv) || !RANGES.has(rg)) return json({ error: 'Bad chart request' }, 400);
+      const ttl = iv === '5m' ? 30 : iv === '15m' || iv === '30m' ? 60 : iv === '1h' ? 300 : 600;
+      return json(await cached(`c:${s}:${iv}:${rg}`, ttl * 1000, () => chart(s, iv, rg)), 200, ttl);
+    }
+    if (type === 'quotes') {
+      const list = [...new Set((p.get('symbols') || '').split(',').map(x => x.trim()).filter(Boolean))];
+      if (!list.length || list.length > 120 || !list.every(x => SYM.test(x))) return json({ error: 'Bad symbols' }, 400);
+      const rows = await pool(list, 12, s => cached(`q:${s}`, 25000, () => quote(s)));
+      return json({ at: Math.floor(Date.now() / 1000), rows }, 200, 30);
+    }
+    if (type === 'news') {
+      const q = (p.get('q') || '').slice(0, 60);
+      if (!q) return json({ error: 'Bad news request' }, 400);
+      return json({ items: await cached(`n:${q}`, 300000, () => news(q)) }, 200, 300);
+    }
+    return json({ error: 'Unknown type' }, 400);
+  } catch (e) {
+    return json({ error: String(e.message || e) }, 502);
+  }
+};
+
+export const config = { path: '/api/yf' };
